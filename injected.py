@@ -709,13 +709,14 @@ def load_networks(after_reconnect=False):
     def done(response):
         for data in response.get("networks") or []:
             network = networks.get(data["id"])
+            is_new = network is None
             if network:
                 network.update(data)
             else:
                 network = networks[data["id"]] = Network(data)
             buffer = server_buffer(network)
             update_nick(network, network.nick)
-            if not after_reconnect:
+            if is_new:
                 print_info(buffer, 0, "status", "network",
                            f"Network {network.name} ({data.get('host')}:{data.get('port')}) "
                            f"is {network.status} as {network.nick}")
@@ -1367,7 +1368,7 @@ def change_network(network, words, rest):
             network.update(data)
         setting_names = {field: name for name, (field, _) in NETWORK_SETTINGS.items()}
         changed = ", ".join(setting_names.get(field, field) for field in fields)
-        say(f"saved {changed} for {network.name}, Injected is reconnecting it")
+        say(f"saved {changed} for {network.name}")
         if drops_secrets(fields) and not any(field in fields for field in SECRETS):
             say("note: Injected forgets the server password, SASL login and connect commands when "
                 "the host, port or TLS settings change, so set them again if you had any")
@@ -1697,7 +1698,7 @@ HELP = """\
         net: manage the networks on your Injected account (needs the 'manage' scope).
              <network> can be left out inside one of the network's buffers.
                add <name> <host>[/<port>] [options]   add a network and connect it
-               set <network> <setting> <value>        change one setting (Injected reconnects it)
+               set <network> <setting> <value>        change one setting
                set <network> -setting=value ...       change several at once
                show <network>                         show its settings
                del <network> -yes                     delete it (message history is kept)
