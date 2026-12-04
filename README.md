@@ -36,6 +36,17 @@ The script connects automatically when it loads. You can also run `/injected con
 - These commands are handled in Injected buffers: `/me /msg /notice /query /join /part /topic /nick /away
   /quote /whois /mode /kick /invite /who /names /list /ctcp`.
 - `/injected connect|disconnect|reconnect|status|list|history [n]|net connect|disconnect|reconnect [net]`
+- Manage the networks on your account with `/injected net` (needs the `manage` scope):
+  ```
+  /injected net add libera irc.libera.chat/6697 -nick=me -autojoin=#weechat,#libera
+  /injected net set libera -sasl_username=me -sasl_password=${sec.data.libera}
+  /injected net set libera realname My Real Name
+  /injected net show libera
+  /injected net del libera -yes
+  ```
+  Passwords are evaluated, so `${sec.data...}` keeps them out of your command history. Changing host, port
+  or TLS makes Injected forget the stored password, SASL login and connect commands unless you set them
+  again in the same command. See `/help injected` for every setting.
 - Closing a channel buffer only closes it locally. Use `/part` to leave the channel.
 - `/injected disconnect` detaches WeeChat. It stops the event stream and blocks sending, but your IRC
   connections stay up on Injected. To take a network off IRC, use `/injected net disconnect <network>`.

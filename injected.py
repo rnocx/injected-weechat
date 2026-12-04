@@ -89,6 +89,8 @@ class Network:
         self.id = data["id"]
         self.buffer = ""
         self.update(data)
+        # fixed at creation, so renaming a network doesn't split its buffers
+        self.slug = "".join(c if c.isalnum() or c in "-_" else "_" for c in self.name) or self.id
 
     def update(self, data):
         self.name = data.get("name") or data.get("host") or self.id
@@ -96,12 +98,6 @@ class Network:
         self.status = state.get("status", "disconnected")
         # the nick the server actually gave us, which may differ from the configured one
         self.nick = state.get("nickname") or data.get("nickname") or ""
-
-    @property
-    def slug(self):
-        """The network name made safe for buffer names."""
-        slug = "".join(c if c.isalnum() or c in "-_" else "_" for c in self.name)
-        return slug or self.id
 
 
 class Chat:
@@ -143,6 +139,7 @@ class Stream:
 
 
 connected = False
+account = {}  # from GET /me
 session = 0  # bumped on every connect/disconnect, so stale login replies are ignored
 networks = {}  # network id -> Network
 chats = {}  # (network id, lowercased name) -> Chat
@@ -1180,6 +1177,7 @@ def connect():
         global connected
         if this_session != session:
             return  # a newer connect or a disconnect happened meanwhile
+        account.update(me)
         token = me.get("token") or {}
         say(f"logged in as {me.get('username')} (plan: {me.get('plan')}, "
             f"token \"{token.get('name')}\", scopes: {','.join(token.get('scopes') or [])})")
@@ -1244,6 +1242,227 @@ def list_networks():
     api("GET", "/networks", on_success=done)
 
 
+# Managing networks on Injected (needs the token's "manage" scope)
+
+# setting name -> (API field, kind of value)
+NETWORK_SETTINGS = {
+    "name": ("name", "text"),
+    "host": ("host", "text"),
+    "port": ("port", "number"),
+    "tls": ("ssl", "bool"),
+    "insecure": ("acceptInvalidCert", "bool"),
+    "nick": ("nickname", "text"),
+    "username": ("username", "text"),
+    "realname": ("realname", "text"),
+    "password": ("password", "secret"),
+    "sasl_username": ("saslUsername", "text"),
+    "sasl_password": ("saslPassword", "secret"),
+    "autoconnect": ("autoConnect", "bool"),
+    "autojoin": ("autoJoinChannels", "list"),
+    "commands": ("performCommands", "commands"),
+    "keepnick": ("keepNick", "bool"),
+}
+FLAGS = {  # -flag shortcuts for /injected net add and set
+    "-tls": ("ssl", True), "-notls": ("ssl", False),
+    "-insecure": ("acceptInvalidCert", True),
+    "-autoconnect": ("autoConnect", True), "-noautoconnect": ("autoConnect", False),
+    "-keepnick": ("keepNick", True),
+}
+# Injected forgets these when the host, port or TLS settings change
+SECRETS = ("password", "saslUsername", "saslPassword", "performCommands")
+
+
+def setting_value(kind, value):
+    if kind == "bool":
+        if value.lower() not in ("on", "off", "yes", "no", "true", "false", "1", "0"):
+            raise ValueError(f"expected on or off, not {value!r}")
+        return weechat.config_string_to_boolean(value) == 1
+    if kind == "number":
+        return int(value)
+    if kind == "secret":
+        # lets you write ${sec.data.name} so the password stays out of your history
+        return weechat.string_eval_expression(value, {}, {}, {})
+    if kind == "list":
+        return [item for item in value.replace(" ", ",").split(",") if item]
+    if kind == "commands":
+        return [command.strip() for command in value.split(";") if command.strip()]
+    return value
+
+
+def parse_network_options(words):
+    """Turn ["-notls", "-nick=bob", "-autojoin=#a,#b"] into API fields."""
+    fields = {}
+    for word in words:
+        if word.lower() in FLAGS:
+            field, value = FLAGS[word.lower()]
+            fields[field] = value
+            continue
+        name, has_value, value = word.lstrip("-").partition("=")
+        if not word.startswith("-") or not has_value or name.lower() not in NETWORK_SETTINGS:
+            raise ValueError(f"unknown option {word!r}")
+        field, kind = NETWORK_SETTINGS[name.lower()]
+        fields[field] = setting_value(kind, value)
+    return fields
+
+
+def drops_secrets(fields):
+    return ("host" in fields or "port" in fields or fields.get("ssl") is False
+            or fields.get("acceptInvalidCert") is True)
+
+
+def add_network(words):
+    """/injected net add <name> <host>[/<port>] [options]"""
+    if len(words) < 2:
+        say_error("usage: /injected net add <name> <host>[/<port>] [-nick=...] [options]")
+        return
+    name, address = words[0], words[1]
+    host, _, port = address.partition("/")
+    try:
+        fields = parse_network_options(words[2:])
+        if port:
+            fields["port"] = int(port)
+    except ValueError as e:
+        say_error(str(e))
+        return
+    fields.update(name=name, host=host)
+    fields.setdefault("nickname", account.get("username") or "")
+    if not fields["nickname"]:
+        say_error("give a nick with -nick=...")
+        return
+
+    def done(response):
+        data = response.get("network")
+        if not data:
+            say_error("Injected didn't return the new network")
+            return
+        network = networks[data["id"]] = Network(data)
+        server_buffer(network)
+        if response.get("ok") is False:
+            say_error(f"added {network.name}, but it couldn't connect: {response.get('connectError')}")
+        else:
+            say(f"added {network.name}, Injected is connecting it")
+
+    api("POST", "/networks", fields, done)
+
+
+def change_network(network, words, rest):
+    """/injected net set <network> <setting> <value>, or -setting=value options"""
+    try:
+        if words[0].startswith("-"):
+            fields = parse_network_options(words)
+        else:
+            setting = words[0].lower()
+            if setting not in NETWORK_SETTINGS:
+                raise ValueError(f"unknown setting {words[0]!r}, one of: {', '.join(NETWORK_SETTINGS)}")
+            value = rest.split(None, 1)[1] if len(rest.split(None, 1)) > 1 else ""
+            field, kind = NETWORK_SETTINGS[setting]
+            fields = {field: setting_value(kind, value)}
+    except (ValueError, IndexError) as e:
+        say_error(str(e) or "usage: /injected net set <network> <setting> <value>")
+        return
+
+    def done(response):
+        data = response.get("network") or (response if response.get("id") else None)
+        if data:
+            network.update(data)
+        setting_names = {field: name for name, (field, _) in NETWORK_SETTINGS.items()}
+        changed = ", ".join(setting_names.get(field, field) for field in fields)
+        say(f"saved {changed} for {network.name}, Injected is reconnecting it")
+        if drops_secrets(fields) and not any(field in fields for field in SECRETS):
+            say("note: Injected forgets the server password, SASL login and connect commands when "
+                "the host, port or TLS settings change, so set them again if you had any")
+
+    api("PATCH", f"/networks/{quote(network.id, safe='')}", fields, done)
+
+
+def delete_network(network):
+    def done(_):
+        for chat in chats_of(network):
+            weechat.buffer_close(chat.buffer)
+        if network.buffer:
+            weechat.buffer_close(network.buffer)
+        networks.pop(network.id, None)
+        say(f"deleted {network.name} from Injected (its message history is kept there)")
+
+    api("DELETE", f"/networks/{quote(network.id, safe='')}", on_success=done)
+
+
+def show_network(network):
+    def done(data):
+        state = data.get("state") or {}
+        flood = data.get("floodProtection") or {}
+        lines = [
+            f"{data.get('name')} (id {data.get('id')})",
+            f"  server:      {data.get('host')}/{data.get('port')}  tls={data.get('ssl')}  "
+            f"insecure={data.get('acceptInvalidCert')}",
+            f"  status:      {state.get('status')} as {state.get('nickname')}, "
+            f"{state.get('channelCount')} channels" + in_parens(state.get("lastError")),
+            f"  nick:        {data.get('nickname')}  username={data.get('username')}  "
+            f"realname={data.get('realname')}",
+            f"  password:    {'set' if data.get('hasPassword') else 'none'}  "
+            f"sasl={data.get('saslUsername') or 'none'}"
+            f"{' (password set)' if data.get('hasSaslPassword') else ''}",
+            f"  autoconnect: {data.get('autoConnect')}  keepnick={data.get('keepNick')}  "
+            f"connect commands={data.get('performCommandCount')}",
+            f"  autojoin:    {' '.join(data.get('autoJoinChannels') or []) or 'none'}",
+            f"  flood:       {'on' if flood.get('enabled') else 'off'}, "
+            f"{flood.get('burstCount')} lines per {flood.get('burstInterval')} ms",
+        ]
+        if data.get("bouncer"):
+            lines.append("  uses Injected's ZNC backend (delete it in Injected itself)")
+        for line in lines:
+            say(line)
+
+    api("GET", f"/networks/{quote(network.id, safe='')}", on_success=done)
+
+
+def complete_networks_cb(data, item, buffer, completion):
+    for network in networks.values():
+        weechat.completion_list_add(completion, network.slug, 0, weechat.WEECHAT_LIST_POS_SORT)
+    return weechat.WEECHAT_RC_OK
+
+
+def complete_settings_cb(data, item, buffer, completion):
+    for setting in NETWORK_SETTINGS:
+        weechat.completion_list_add(completion, setting, 0, weechat.WEECHAT_LIST_POS_SORT)
+    return weechat.WEECHAT_RC_OK
+
+
+def network_command(buffer, words, args):
+    """/injected net <action> ..."""
+    action = words[0].lower() if words else ""
+    if action == "add":
+        add_network(words[1:])
+        return
+
+    # everything else takes a network name, or uses the current buffer's network
+    explicit = len(words) > 1 and find_network(words[1])
+    network = explicit or context(buffer)[0]
+    rest_words = words[2:] if explicit else words[1:]
+    if not network:
+        say_error("unknown network: give its name, or run this from one of its buffers")
+    elif action in ("connect", "disconnect", "reconnect"):
+        api("POST", network_path(network, action),
+            on_success=lambda _: say(f"{action} requested for {network.name}"))
+    elif action == "show":
+        show_network(network)
+    elif action == "set":
+        if not rest_words:
+            say_error("usage: /injected net set [<network>] <setting> <value>  "
+                      f"(settings: {', '.join(NETWORK_SETTINGS)})")
+        else:
+            rest = args.split(None, 3 if explicit else 2)[-1]
+            change_network(network, rest_words, rest)
+    elif action == "del":
+        if "-yes" not in rest_words:
+            say_error(f"this removes {network.name} from Injected, run "
+                      f"/injected net del {network.slug} -yes to confirm")
+        else:
+            delete_network(network)
+    else:
+        say_error("usage: /injected net add|set|show|del|connect|disconnect|reconnect ...")
+
+
 def injected_command_cb(data, buffer, args):
     words = args.split()
     action = words[0].lower() if words else "status"
@@ -1262,13 +1481,8 @@ def injected_command_cb(data, buffer, args):
             say(f"  {network.name} [{network.status}] nick={network.nick} id={network.id}")
     elif action == "list":
         list_networks()
-    elif action == "net" and len(words) >= 2 and words[1] in ("connect", "disconnect", "reconnect"):
-        network = find_network(words[2]) if len(words) >= 3 else context(buffer)[0]
-        if not network:
-            say_error("unknown network: give its name, or run this from one of its buffers")
-        else:
-            api("POST", network_path(network, words[1]),
-                on_success=lambda _: say(f"{words[1]} requested for {network.name}"))
+    elif action == "net":
+        network_command(buffer, words[1:], args)
     elif action == "history":
         network, chat = context(buffer)
         if not chat:
@@ -1479,8 +1693,29 @@ HELP = """\
   reconnect: disconnect, then connect
      status: show the API and stream status and known networks
        list: list the networks on your Injected account
-        net: ask Injected to connect, disconnect or reconnect a network (needs the 'manage' scope)
     history: fetch the last <n> lines into the current buffer
+        net: manage the networks on your Injected account (needs the 'manage' scope).
+             <network> can be left out inside one of the network's buffers.
+               add <name> <host>[/<port>] [options]   add a network and connect it
+               set <network> <setting> <value>        change one setting (Injected reconnects it)
+               set <network> -setting=value ...       change several at once
+               show <network>                         show its settings
+               del <network> -yes                     delete it (message history is kept)
+               connect|disconnect|reconnect <network> take it on or off IRC
+             Options for add and set: -tls -notls -insecure -autoconnect -noautoconnect -keepnick
+             and -<setting>=<value> for any setting below (no spaces, use set for those).
+             Settings: name host port tls insecure nick username realname password
+               sasl_username sasl_password autoconnect keepnick
+               autojoin (#a,#b) commands (raw lines separated by ;)
+             Passwords are evaluated, so -password=${sec.data.mynet} keeps them out of your history.
+             Changing host, port or TLS makes Injected forget the password, SASL login and
+             commands, unless you set them again in the same command.
+
+Examples:
+  /injected net add libera irc.libera.chat/6697 -nick=me -autojoin=#weechat,#libera
+  /injected net set libera -sasl_username=me -sasl_password=${sec.data.libera}
+  /injected net set libera realname My Real Name
+  /injected net del libera -yes
 
 Setup:
   1. In Injected, open user menu > Account settings > API tokens and create a token with the
@@ -1509,12 +1744,17 @@ def main():
 
     weechat.hook_command(
         SCRIPT_NAME, "Use your Injected IRC networks",
-        "connect || disconnect || reconnect || status || list"
-        " || net connect|disconnect|reconnect [<network>] || history [<n>]",
+        "connect || disconnect || reconnect || status || list || history [<n>]"
+        " || net add <name> <host>[/<port>] [options]"
+        " || net set|show|del|connect|disconnect|reconnect [<network>] ...",
         HELP,
-        "connect || disconnect || reconnect || status || list"
-        " || net connect|disconnect|reconnect || history",
+        "connect || disconnect || reconnect || status || list || history"
+        " || net add"
+        " || net set %(injected_networks) %(injected_settings)"
+        " || net show|del|connect|disconnect|reconnect %(injected_networks)",
         "injected_command_cb", "")
+    weechat.hook_completion("injected_networks", "Injected networks", "complete_networks_cb", "")
+    weechat.hook_completion("injected_settings", "Injected network settings", "complete_settings_cb", "")
     for name in IRC_COMMANDS:
         weechat.hook_command_run(f"/{name}", "irc_command_cb", "")
         weechat.hook_command_run(f"/{name} *", "irc_command_cb", "")
