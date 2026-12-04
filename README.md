@@ -78,3 +78,7 @@ The script connects automatically when it loads. You can also run `/injected con
 - Injected allows 120 requests a minute per token. The script queues requests and stays under 100 a
   minute, so there's always room to reopen the event stream. Logging in and anything you type go ahead
   of bulk history and nicklist loads. If it still gets a 429, it waits for `Retry-After` and retries.
+
+## License
+
+GPL-3.0-or-later, the same license as WeeChat. See [LICENSE](LICENSE).
