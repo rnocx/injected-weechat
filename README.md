@@ -48,8 +48,9 @@ The script connects automatically when it loads. You can also run `/injected con
   or TLS makes Injected forget the stored password, SASL login and connect commands unless you set them
   again in the same command. See `/help injected` for every setting.
 - Closing a channel buffer only closes it locally. Use `/part` to leave the channel.
-- `/injected disconnect` detaches WeeChat. It stops the event stream and blocks sending, but your IRC
-  connections stay up on Injected. To take a network off IRC, use `/injected net disconnect <network>`.
+- `/injected disconnect` detaches WeeChat. It stops the event stream and closes the Injected buffers, but
+  your IRC connections stay up on Injected. `/injected reconnect` keeps the buffers open and fills in what
+  you missed. To take a network off IRC, use `/injected net disconnect <network>`.
 - Replies to `/quote` and `/mode` only show up when Injected has an event for them (whois, names,
   errors and so on).
 

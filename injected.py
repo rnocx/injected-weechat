@@ -1166,7 +1166,9 @@ EVENT_HANDLERS = {
 
 def buffer_switch_cb(data, signal, buffer):
     chat = buffers.get(buffer)
-    if option_on("mark_read") and isinstance(chat, Chat) and chat.newest > chat.read_upto:
+    if not connected or not isinstance(chat, Chat):
+        return weechat.WEECHAT_RC_OK
+    if option_on("mark_read") and chat.newest > chat.read_upto:
         mark_read(chat)
     return weechat.WEECHAT_RC_OK
 
@@ -1213,7 +1215,8 @@ def connect():
     api("GET", "/me", on_success=logged_in, urgent=True)
 
 
-def disconnect():
+def disconnect(close_buffers=True):
+    """Detach from Injected. /injected reconnect keeps the buffers open."""
     global connected, session
     connected = False
     session += 1
@@ -1223,13 +1226,19 @@ def disconnect():
     for request in list(request_queue):
         if request[0] == "GET":
             request_queue.remove(request)
-    # like the irc plugin: say so in every buffer and empty the nicklists,
-    # they'll be refilled on the next connect
-    for buffer, owner in list(buffers.items()):
-        print_info(buffer, 0, "disconnect", "network",
-                   "Disconnected from Injected (your IRC connections stay up there)")
-        if isinstance(owner, Chat) and owner.is_channel:
-            clear_members(owner)
+    if close_buffers:
+        # buffer_close_cb forgets each chat and server buffer as it goes
+        for buffer in list(buffers):
+            weechat.buffer_close(buffer)
+        networks.clear()
+    else:
+        # like the irc plugin: say so in every buffer and empty the nicklists,
+        # they'll be refilled on the next connect
+        for buffer, owner in list(buffers.items()):
+            print_info(buffer, 0, "disconnect", "network",
+                       "Disconnected from Injected (your IRC connections stay up there)")
+            if isinstance(owner, Chat) and owner.is_channel:
+                clear_members(owner)
     say("disconnected from the API (Injected keeps your IRC connections up, "
         "use /injected net disconnect to take a network off IRC)")
 
@@ -1488,7 +1497,7 @@ def injected_command_cb(data, buffer, args):
     elif action == "disconnect":
         disconnect()
     elif action == "reconnect":
-        disconnect()
+        disconnect(close_buffers=False)
         connect()
     elif action == "status":
         say(f"api: {'connected' if connected else 'disconnected'}, "
@@ -1704,9 +1713,9 @@ def unload_cb():
 
 HELP = """\
     connect: log in to the API, open buffers and start the event stream
- disconnect: detach WeeChat: stop the event stream and sending (your IRC connections
-             stay up on Injected, use "net disconnect" to take a network off IRC)
-  reconnect: disconnect, then connect
+ disconnect: detach WeeChat: stop the event stream and close the Injected buffers (your IRC
+             connections stay up on Injected, use "net disconnect" to take a network off IRC)
+  reconnect: disconnect and connect again, keeping the buffers open
      status: show the API and stream status and known networks
        list: list the networks on your Injected account
     history: fetch the last <n> lines into the current buffer
