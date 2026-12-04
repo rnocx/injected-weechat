@@ -37,6 +37,10 @@ The script connects automatically when it loads. You can also run `/injected con
   /quote /whois /mode /kick /invite /who /names /list /ctcp`.
 - `/injected connect|disconnect|reconnect|status|list|history [n]|net connect|disconnect|reconnect [net]`
 - Closing a channel buffer only closes it locally. Use `/part` to leave the channel.
+- `/injected disconnect` detaches WeeChat. It stops the event stream and blocks sending, but your IRC
+  connections stay up on Injected. To take a network off IRC, use `/injected net disconnect <network>`.
+- Replies to `/quote` and `/mode` only show up when Injected has an event for them (whois, names,
+  errors and so on).
 
 ## Options (`/fset plugins.var.python.injected`)
 
@@ -60,3 +64,6 @@ The script connects automatically when it loads. You can also run `/injected con
 - Backlog lines are tagged `no_log` and `notify_none`, so they don't fill your logs or the hotlist again.
   Lines from the gap after a reconnect are logged and notify as usual.
 - Injected limits a message to 400 bytes, so longer input is split.
+- Injected allows 120 requests a minute per token. The script queues requests and stays under 100 a
+  minute, so there's always room to reopen the event stream. Logging in and anything you type go ahead
+  of bulk history and nicklist loads. If it still gets a 429, it waits for `Retry-After` and retries.
