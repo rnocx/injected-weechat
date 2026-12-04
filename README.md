@@ -1,0 +1,62 @@
+# injected.py — Injected IRC for WeeChat
+
+A WeeChat Python script that connects to your [Injected](https://injected-irc.com) account through its
+[HTTP API](https://injected-irc.com/developers.html). Your IRC connections stay on Injected, and WeeChat
+becomes another client for them, with buffers, nicklists, history, highlights and read markers.
+
+## Requirements
+
+- WeeChat ≥ 4.1 (needs `hook_url`)
+- `python3` on `PATH`. The live event stream runs in a small helper process that uses only the standard library.
+
+## Install
+
+```sh
+cp injected.py ~/.local/share/weechat/python/
+ln -s ../injected.py ~/.local/share/weechat/python/autoload/   # optional: load on start
+```
+
+1. In Injected, go to **user menu → Account settings → API tokens** and create a token with scopes
+   `read` and `send`. Add `manage` only if you want `/injected net connect|disconnect|reconnect`.
+2. In WeeChat:
+
+```
+/secure set injected_token inj_pat_xxxxxxxx
+/set plugins.var.python.injected.token "${sec.data.injected_token}"
+/python load injected.py
+```
+
+The script connects automatically when it loads. You can also run `/injected connect`.
+
+## Usage
+
+- Each network gets a server buffer (`python.server.<net>`). Each channel or query gets its own buffer
+  (`python.<net>.<target>`).
+- Text you type in a channel or query buffer is sent with `POST /messages`.
+- These commands are handled in Injected buffers: `/me /msg /notice /query /join /part /topic /nick /away
+  /quote /whois /mode /kick /invite /who /names /list /ctcp`.
+- `/injected connect|disconnect|reconnect|status|list|history [n]|net connect|disconnect|reconnect [net]`
+- Closing a channel buffer only closes it locally. Use `/part` to leave the channel.
+
+## Options (`/fset plugins.var.python.injected`)
+
+| option          | default                            | meaning                                                     |
+|-----------------|------------------------------------|-------------------------------------------------------------|
+| `token`         | `""`                               | API token (evaluated, so `${sec.data...}` works)            |
+| `base_url`      | `https://injected-irc.com/api/v1`  | API base                                                    |
+| `python`        | `python3`                          | interpreter for the event-stream helper                    |
+| `autoconnect`   | `on`                               | connect on load                                             |
+| `history_lines` | `50`                               | backlog lines fetched per buffer (0–500)                    |
+| `mark_read`     | `on`                               | move Injected's read marker when you switch to a buffer     |
+| `sync_read`     | `on`                               | drop a buffer from the hotlist when it is read elsewhere    |
+| `show_joins`    | `on`                               | show join/part/quit                                         |
+
+## How it works
+
+- REST calls use `weechat.hook_url`, so they never block.
+- `GET /events` (SSE) runs in a child process (`hook_process_hashtable`). The token goes to it on stdin, so
+  it never appears in `ps`. If the stream drops, the script reconnects with exponential backoff (up to 60s)
+  and fills the gap from history. It stops after a 401.
+- Backlog lines are tagged `no_log` and `notify_none`, so they don't fill your logs or the hotlist again.
+  Lines from the gap after a reconnect are logged and notify as usual.
+- Injected limits a message to 400 bytes, so longer input is split.

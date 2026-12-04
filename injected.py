@@ -1,0 +1,1371 @@
+# injected.py - use your Injected IRC (https://injected-irc.com) networks from WeeChat
+#
+# Injected keeps you connected to IRC around the clock. This script talks to its
+# HTTP API (https://injected-irc.com/developers.html) so WeeChat becomes one more
+# client for those connections.
+#
+# Normal API calls go through weechat.hook_url. The live event stream is
+# Server-Sent Events, which hook_url can't stream, so a tiny python helper
+# process reads it and pipes the lines back to us.
+#
+# Needs WeeChat 4.1+ and python3. Setup is in README.md and /help injected.
+
+import json
+import time
+from urllib.parse import quote
+
+import weechat
+
+SCRIPT_NAME = "injected"
+SCRIPT_AUTHOR = "rnocx <rnocx@nixsec.se>"
+SCRIPT_VERSION = "0.1.0"
+SCRIPT_LICENSE = "MIT"
+SCRIPT_DESC = "Use Injected IRC networks through the Injected HTTP API"
+
+OPTIONS = {
+    "token": ("", "API token (inj_pat_...), evaluated so ${sec.data.injected_token} works"),
+    "base_url": ("https://injected-irc.com/api/v1", "API base URL"),
+    "python": ("python3", "Python interpreter that runs the event stream helper"),
+    "autoconnect": ("on", "Connect when the script is loaded"),
+    "history_lines": ("50", "History lines to fetch when a buffer is opened (0-500)"),
+    "mark_read": ("on", "Move Injected's read marker when you switch to a buffer"),
+    "sync_read": ("on", "Drop a buffer from the hotlist when it's read in another Injected client"),
+    "show_joins": ("on", "Show joins, parts and quits"),
+}
+
+CHANNEL_PREFIXES = "#&+!"
+NICK_PREFIXES = "~&@%+"  # highest rank first
+NICK_PREFIX_COLORS = {"~": "lightred", "&": "lightred", "@": "lightgreen",
+                      "%": "lightmagenta", "+": "yellow"}
+MODE_TO_PREFIX = {"q": "~", "a": "&", "o": "@", "h": "%", "v": "+"}
+
+MAX_MESSAGE_BYTES = 400  # Injected's limit for one line
+HTTP_TIMEOUT_MS = 30000
+MAX_RECONNECT_DELAY = 60
+
+# Runs as `python3 -u -c STREAM_HELPER <url>`. The token arrives on stdin so it
+# never shows up in `ps`. Output is one line per input line, tagged so we can
+# tell them apart: "STATUS <code>", "ERROR <text>" or "L<sse line>".
+STREAM_HELPER = r'''
+import sys, urllib.request, urllib.error
+
+def say(line):
+    sys.stdout.write(line.replace("\n", " ") + "\n")
+    sys.stdout.flush()
+
+token = sys.stdin.readline().strip()
+request = urllib.request.Request(sys.argv[1], headers={
+    "Authorization": "Bearer " + token,
+    "Accept": "text/event-stream",
+    "Cache-Control": "no-cache",
+    "User-Agent": "weechat-injected",
+})
+try:
+    response = urllib.request.urlopen(request, timeout=90)
+except urllib.error.HTTPError as e:
+    say("STATUS %d %s" % (e.code, e.read().decode("utf-8", "replace")))
+    sys.exit()
+except Exception as e:
+    say("ERROR %s" % e)
+    sys.exit()
+
+say("STATUS %d" % response.status)
+try:
+    for line in response:
+        say("L" + line.decode("utf-8", "replace").rstrip("\r\n"))
+except Exception as e:
+    say("ERROR %s" % e)
+'''
+
+
+class Network:
+    def __init__(self, data):
+        self.id = data["id"]
+        self.buffer = ""
+        self.update(data)
+
+    def update(self, data):
+        self.name = data.get("name") or data.get("host") or self.id
+        state = data.get("state") or {}
+        self.status = state.get("status", "disconnected")
+        # the nick the server actually gave us, which may differ from the configured one
+        self.nick = state.get("nickname") or data.get("nickname") or ""
+
+    @property
+    def slug(self):
+        """The network name made safe for buffer names."""
+        slug = "".join(c if c.isalnum() or c in "-_" else "_" for c in self.name)
+        return slug or self.id
+
+
+class Chat:
+    """A channel or private conversation, and the buffer showing it."""
+
+    def __init__(self, network, name, kind):
+        self.network = network
+        self.name = name
+        self.kind = kind  # "channel" or "private"
+        self.buffer = ""
+        self.members = {}  # lowercased nick -> (nick, prefix)
+        self.newest = 0  # timestamp (ms) of the newest line shown
+        self.read_upto = 0  # Injected's read marker (ms)
+        self.history_loaded = False
+
+    @property
+    def is_channel(self):
+        return self.kind == "channel"
+
+
+class Stream:
+    """State of the SSE helper process."""
+
+    def __init__(self):
+        self.hook = ""
+        self.retry_timer = ""
+        self.retry_delay = 1
+        self.was_connected = False
+        self.reset()
+
+    def reset(self):
+        self.partial_line = ""
+        self.event_name = ""
+        self.data_lines = []
+        self.http_status = None
+
+
+connected = False
+networks = {}  # network id -> Network
+chats = {}  # (network id, lowercased name) -> Chat
+buffers = {}  # buffer pointer -> Network (server buffer) or Chat
+pending_joins = set()  # (network id, lowercased channel) joined from here
+stream = Stream()
+http_callbacks = {}
+http_counter = 0
+
+
+# Small helpers
+
+def option(name):
+    return weechat.config_get_plugin(name)
+
+
+def option_on(name):
+    return weechat.config_string_to_boolean(option(name)) == 1
+
+
+def get_token():
+    return weechat.string_eval_expression(option("token"), {}, {}, {}).strip()
+
+
+def is_channel(name):
+    return bool(name) and name[0] in CHANNEL_PREFIXES
+
+
+def say(message):
+    weechat.prnt("", f"{weechat.prefix('network')}{SCRIPT_NAME}: {message}")
+
+
+def say_error(message):
+    weechat.prnt("", f"{weechat.prefix('error')}{SCRIPT_NAME}: {message}")
+
+
+def colored(nick):
+    return weechat.info_get("nick_color", nick) + nick + weechat.color("reset")
+
+
+def in_parens(text):
+    return f" ({irc_colors(text)}{weechat.color('reset')})" if text else ""
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def find_chat(network, name):
+    return chats.get((network.id, name.lower()))
+
+
+def network_path(network, endpoint):
+    return f"/networks/{quote(network.id, safe='')}/{endpoint}"
+
+
+# HTTP
+
+def api(method, path, body=None, on_success=None, params=None):
+    global http_counter
+    token = get_token()
+    if not token:
+        say_error("no token set, see /help injected")
+        return
+
+    url = option("base_url").rstrip("/") + path
+    if params:
+        url += "?" + "&".join(f"{key}={quote(str(value), safe='')}" for key, value in params.items())
+
+    headers = [f"Authorization: Bearer {token}",
+               "Accept: application/json",
+               f"User-Agent: weechat-injected/{SCRIPT_VERSION}"]
+    options = {}
+    if method != "GET":
+        headers.append("Content-Type: application/json")
+        options["postfields"] = json.dumps(body or {})
+        if method != "POST":
+            options["customrequest"] = method
+    options["httpheader"] = "\n".join(headers)
+
+    http_counter += 1
+    request_id = str(http_counter)
+    http_callbacks[request_id] = (on_success, f"{method} {path}")
+    weechat.hook_url(url, options, HTTP_TIMEOUT_MS, "http_done_cb", request_id)
+
+
+def http_done_cb(request_id, url, options, output):
+    on_success, what = http_callbacks.pop(request_id, (None, url))
+    status = int(output.get("response_code") or 0)
+    try:
+        body = json.loads(output.get("output") or "{}")
+    except ValueError:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+
+    if status == 0:
+        say_error(f"{what} failed: {output.get('error') or 'no response'}")
+    elif status >= 400:
+        message = f"{what}: HTTP {status} {body.get('code', '')}"
+        if body.get("error"):
+            message += f" - {body['error']}"
+        if status == 429:
+            for header in output.get("headers", "").splitlines():
+                if header.lower().startswith("retry-after:"):
+                    message += f" (retry in {header.split(':', 1)[1].strip()}s)"
+        say_error(message)
+    elif on_success:
+        try:
+            on_success(body)
+        except Exception as e:
+            say_error(f"error handling {what}: {e!r}")
+    return weechat.WEECHAT_RC_OK
+
+
+# Buffers
+
+def buffer_input_cb(data, buffer, text):
+    chat = buffers.get(buffer)
+    if isinstance(chat, Network):
+        weechat.prnt(buffer, f"{weechat.prefix('error')}This is a server buffer: "
+                             "use /quote <raw line> or /join #channel")
+    elif chat:
+        for line in text.split("\n"):
+            if line:
+                send_message(chat.network, chat.name, line)
+    return weechat.WEECHAT_RC_OK
+
+
+def buffer_close_cb(data, buffer):
+    # Closing only removes the buffer here. Leaving a channel is /part.
+    owner = buffers.pop(buffer, None)
+    if isinstance(owner, Network):
+        owner.buffer = ""
+    elif owner:
+        chats.pop((owner.network.id, owner.name.lower()), None)
+    return weechat.WEECHAT_RC_OK
+
+
+def open_buffer(name):
+    return (weechat.buffer_search("python", name)
+            or weechat.buffer_new(name, "buffer_input_cb", "", "buffer_close_cb", ""))
+
+
+def set_nick_vars(buffer, network):
+    weechat.buffer_set(buffer, "localvar_set_nick", network.nick)
+    if network.nick:
+        weechat.buffer_set(buffer, "highlight_words", network.nick)
+
+
+def server_buffer(network):
+    if network.buffer:
+        return network.buffer
+    buffer = open_buffer(f"server.{network.slug}")
+    weechat.buffer_set(buffer, "short_name", network.slug)
+    weechat.buffer_set(buffer, "title", f"Injected: {network.name} [{network.status}]")
+    weechat.buffer_set(buffer, "localvar_set_type", "server")
+    weechat.buffer_set(buffer, "localvar_set_server", network.slug)
+    weechat.buffer_set(buffer, "localvar_set_channel", network.slug)
+    set_nick_vars(buffer, network)
+    network.buffer = buffer
+    buffers[buffer] = network
+    return buffer
+
+
+def open_chat(network, name, kind=None, history=True):
+    """Find the chat for a channel or nick, creating its buffer if needed.
+
+    Pass history=False when a live event opens the buffer: the backlog would
+    end up printed below the line that opened it.
+    """
+    chat = find_chat(network, name)
+    if chat:
+        return chat
+
+    kind = kind or ("channel" if is_channel(name) else "private")
+    chat = Chat(network, name, kind)
+    chats[(network.id, name.lower())] = chat
+    chat.buffer = buffer = open_buffer(f"{network.slug}.{name}")
+    buffers[buffer] = chat
+
+    weechat.buffer_set(buffer, "short_name", name)
+    weechat.buffer_set(buffer, "localvar_set_type", kind)
+    weechat.buffer_set(buffer, "localvar_set_server", network.slug)
+    weechat.buffer_set(buffer, "localvar_set_channel", name)
+    set_nick_vars(buffer, network)
+    if chat.is_channel:
+        weechat.buffer_set(buffer, "nicklist", "1")
+        weechat.buffer_set(buffer, "nicklist_display_groups", "0")
+        weechat.buffer_set(buffer, "title", name)
+        load_members(chat)
+    else:
+        weechat.buffer_set(buffer, "title", f"Query with {name} ({network.name})")
+
+    chat.history_loaded = True
+    if history:
+        load_history(chat)
+    return chat
+
+
+def update_nick(network, nick):
+    network.nick = nick
+    for buffer, owner in buffers.items():
+        if owner is network or getattr(owner, "network", None) is network:
+            set_nick_vars(buffer, network)
+
+
+def chats_of(network):
+    return [chat for chat in list(chats.values()) if chat.network is network]
+
+
+# Nicklist
+
+def nicklist_group(buffer, prefix):
+    rank = NICK_PREFIXES.find(prefix) if prefix else -1
+    if rank < 0:
+        rank = len(NICK_PREFIXES)
+    # WeeChat sorts groups by name and hides the "NNN|" part
+    name = f"{rank:03d}|{prefix or 'normal'}"
+    return (weechat.nicklist_search_group(buffer, "", name)
+            or weechat.nicklist_add_group(buffer, "", name, "weechat.color.nicklist_group", 1))
+
+
+def add_member(chat, nick, prefix=""):
+    if not nick:
+        return
+    remove_member(chat, nick)
+    chat.members[nick.lower()] = (nick, prefix)
+    weechat.nicklist_add_nick(chat.buffer, nicklist_group(chat.buffer, prefix), nick,
+                              weechat.info_get("nick_color", nick), prefix or " ",
+                              NICK_PREFIX_COLORS.get(prefix, "lightblue"), 1)
+
+
+def remove_member(chat, nick):
+    """Remove a nick from the nicklist. Returns True if it was there."""
+    if not nick:
+        return False
+    pointer = weechat.nicklist_search_nick(chat.buffer, "", nick)
+    if pointer:
+        weechat.nicklist_remove_nick(chat.buffer, pointer)
+    return chat.members.pop(nick.lower(), None) is not None
+
+
+def clear_members(chat):
+    chat.members = {}
+    weechat.nicklist_remove_all(chat.buffer)
+
+
+def set_members(chat, users):
+    clear_members(chat)
+    for user in users or []:
+        nick, prefix = parse_member(user)
+        add_member(chat, nick, prefix)
+
+
+def parse_member(user):
+    """Members come as {nick, prefix, modes} dicts or as "@nick" strings."""
+    if isinstance(user, str):
+        nick = user.lstrip(NICK_PREFIXES)
+        prefix = user[:1] if nick != user else ""
+        return nick, prefix
+
+    nick = user.get("nick") or user.get("nickname") or ""
+    prefix = (user.get("prefix") or "")[:1]
+    if not prefix:
+        # no prefix given: use the highest-ranked mode the user has
+        found = [MODE_TO_PREFIX.get(mode, mode) for mode in user.get("modes") or []]
+        found = [p for p in found if p in NICK_PREFIXES]
+        if found:
+            prefix = min(found, key=NICK_PREFIXES.find)
+    return nick, prefix
+
+
+# Printing
+
+def irc_colors(text):
+    """Turn IRC bold/color codes into WeeChat colors."""
+    return weechat.hook_modifier_exec("irc_color_decode", "1", text or "")
+
+
+def print_line(buffer, timestamp, tags, prefix, text):
+    if not buffer:
+        return
+    # server text (MOTD, notices) can span several lines and end in \r\n
+    for line in text.replace("\r", "").split("\n") or [""]:
+        weechat.prnt_date_tags(buffer, int(timestamp or 0) // 1000, ",".join(tags),
+                               f"{prefix}\t{line}")
+
+
+def message_tags(kind, nick, own=False, backlog=False, private=False):
+    color = weechat.info_get("nick_color_name", nick)
+    tags = [f"injected_{kind}", f"nick_{nick}", f"prefix_nick_{color}",
+            "no_log" if backlog else "log1"]
+    if own:
+        tags += ["self_msg", "no_highlight", "notify_none"]
+    elif backlog:
+        # old lines shouldn't light up the hotlist again
+        tags += ["no_highlight", "notify_none"]
+    else:
+        tags.append("notify_private" if private else "notify_message")
+    return tags
+
+
+def print_message(chat, nick, text, timestamp, action=False, own=False, backlog=False):
+    text = irc_colors(text)
+    tags = message_tags("action" if action else "privmsg", nick, own, backlog,
+                        private=not chat.is_channel)
+    if action:
+        print_line(chat.buffer, timestamp, tags + ["irc_action"], weechat.prefix("action"),
+                   f"{colored(nick)} {text}")
+    else:
+        print_line(chat.buffer, timestamp, tags, colored(nick), text)
+    saw_line(chat, timestamp)
+
+
+def print_notice(buffer, nick, text, timestamp, own=False, backlog=False):
+    text = irc_colors(text)
+    sender = colored(nick) if nick else "server"
+    print_line(buffer, timestamp, message_tags("notice", nick, own, backlog), weechat.prefix("network"),
+               f"{weechat.color('green')}Notice{weechat.color('reset')}({sender}): {text}")
+
+
+def print_info(buffer, timestamp, kind, prefix, text, nick="", backlog=False):
+    """Status lines: joins, topics, modes and so on. These never notify."""
+    tags = [f"injected_{kind}", f"nick_{nick}", "no_log" if backlog else "log1",
+            "no_highlight", "notify_none"]
+    if kind in ("join", "part", "quit"):
+        tags.append("irc_smart_filter")
+    print_line(buffer, timestamp, tags, weechat.prefix(prefix), text)
+
+
+def saw_line(chat, timestamp):
+    chat.newest = max(chat.newest, int(timestamp or 0))
+
+
+def user_host(event):
+    ident, host = event.get("ident"), event.get("hostname")
+    if not (ident or host):
+        return ""
+    return (f" {weechat.color('chat_delimiters')}({weechat.color('chat_host')}{ident or '*'}@{host or '*'}"
+            f"{weechat.color('chat_delimiters')}){weechat.color('reset')}")
+
+
+def print_history_line(chat, message, backlog=True):
+    """Print one message from GET /messages."""
+    kind = message.get("type")
+    nick = message.get("nick") or ""
+    text = message.get("text") or ""
+    when = message.get("timestamp") or 0
+    buffer = chat.buffer
+
+    if kind in ("privmsg", "action"):
+        own = bool(nick) and nick == chat.network.nick
+        print_message(chat, nick, text, when, kind == "action", own, backlog)
+        return
+
+    saw_line(chat, when)
+    if kind == "notice":
+        print_notice(buffer, nick, text, when, backlog=backlog)
+        return
+    if kind in ("join", "part", "quit") and not option_on("show_joins"):
+        return
+
+    # For everything else Injected already sends a readable sentence, like
+    # "bob (~bob@host) has joined #chan" or "bob sets mode +o alice".
+    text = irc_colors(text)
+    if nick and text.startswith(nick):
+        text = colored(nick) + text[len(nick):]
+    prefix = {"join": "join", "part": "quit", "quit": "quit", "kick": "quit"}.get(kind, "network")
+    print_info(buffer, when, kind or "other", prefix, text, nick, backlog)
+
+
+# Loading data from the API
+
+def load_history(chat, missed_only=False):
+    """Fetch recent history for a chat.
+
+    With missed_only, only print lines newer than what we've shown: that's the
+    gap after the event stream reconnects, so those lines log and notify as usual.
+    """
+    try:
+        limit = max(0, min(500, int(option("history_lines"))))
+    except ValueError:
+        limit = 50
+    if missed_only:
+        limit = max(limit, 100)
+    if not limit:
+        return
+    shown_before = chat.newest
+
+    def done(response):
+        messages = response.get("messages") or []
+        if missed_only:
+            messages = [m for m in messages if (m.get("timestamp") or 0) > shown_before]
+        elif chat.newest:
+            # live lines arrived while we waited, so skip anything they cover
+            first_live = chat.newest
+            messages = [m for m in messages if (m.get("timestamp") or 0) < first_live]
+        if not messages or not chat.buffer:
+            return
+        for message in messages:
+            print_history_line(chat, message, backlog=not missed_only)
+        if not missed_only:
+            print_line(chat.buffer, 0, ["no_log", "notify_none"], "",
+                       f"{weechat.color('darkgray')}---- end of history ----")
+
+    api("GET", network_path(chat.network, "messages"), on_success=done,
+        params={"target": chat.name, "limit": limit})
+
+
+def load_members(chat):
+    api("GET", network_path(chat.network, "members"), params={"channel": chat.name},
+        on_success=lambda response: set_members(chat, response.get("members")))
+
+
+def load_topics(network):
+    def done(response):
+        for channel in response.get("channels") or []:
+            chat = find_chat(network, channel.get("name") or "")
+            if chat:
+                set_topic(chat, channel.get("topic"))
+    api("GET", network_path(network, "channels"), on_success=done)
+
+
+def set_topic(chat, topic):
+    weechat.buffer_set(chat.buffer, "title", irc_colors(topic) or chat.name)
+
+
+def load_read_state(network):
+    def done(response):
+        for marker in response.get("readState") or []:
+            chat = find_chat(network, marker.get("target") or "")
+            if chat:
+                chat.read_upto = max(chat.read_upto, int(marker.get("lastReadTimestamp") or 0))
+    api("GET", network_path(network, "read-state"), on_success=done)
+
+
+def load_chats(network, resync=False):
+    """Open a buffer for every joined channel and past private chat."""
+    def name_of(entry, *keys):
+        if isinstance(entry, str):
+            return entry
+        return next((entry[key] for key in keys if entry.get(key)), "")
+
+    def done(response):
+        for entry in response.get("channels") or []:
+            name = name_of(entry, "name", "target")
+            if not name:
+                continue
+            if resync and find_chat(network, name):
+                load_members(find_chat(network, name))
+            else:
+                open_chat(network, name, "channel")
+        if not resync:
+            for entry in response.get("queries") or []:
+                name = name_of(entry, "nick", "name", "target")
+                if name:
+                    open_chat(network, name, "private")
+        load_topics(network)
+        load_read_state(network)
+
+    api("GET", network_path(network, "buffers"), on_success=done)
+
+
+def load_networks(after_reconnect=False):
+    def done(response):
+        for data in response.get("networks") or []:
+            network = networks.get(data["id"])
+            if network:
+                network.update(data)
+            else:
+                network = networks[data["id"]] = Network(data)
+            buffer = server_buffer(network)
+            update_nick(network, network.nick)
+            if not after_reconnect:
+                print_info(buffer, 0, "status", "network",
+                           f"Network {network.name} ({data.get('host')}:{data.get('port')}) "
+                           f"is {network.status} as {network.nick}")
+            load_chats(network)
+        if after_reconnect:
+            for chat in list(chats.values()):
+                load_history(chat, missed_only=True)
+
+    api("GET", "/networks", on_success=done)
+
+
+# Sending
+
+def send_message(network, target, text, kind="message"):
+    for chunk in split_utf8(text, MAX_MESSAGE_BYTES):
+        body = {"target": target, "text": chunk}
+        if kind != "message":
+            body["type"] = kind
+        on_success = None
+        if kind == "notice":
+            # notices don't come back on the event stream, so echo them ourselves
+            def on_success(response, chunk=chunk):
+                chat = find_chat(network, target)
+                buffer = chat.buffer if chat else server_buffer(network)
+                print_notice(buffer, network.nick, f"-> {target}: {chunk}",
+                             response.get("timestamp") or now_ms(), own=True)
+        api("POST", network_path(network, "messages"), body, on_success)
+
+
+def split_utf8(text, limit):
+    """Split text into pieces of at most `limit` bytes, never inside a character."""
+    pieces, current, size = [], "", 0
+    for char in text:
+        char_size = len(char.encode("utf-8"))
+        if size + char_size > limit:
+            pieces.append(current)
+            current, size = "", 0
+        current += char
+        size += char_size
+    if current:
+        pieces.append(current)
+    return pieces
+
+
+# Event stream
+
+def start_stream():
+    stop_stream()
+    token = get_token()
+    if not token:
+        say_error("no token set, see /help injected")
+        return
+
+    stream.reset()
+    url = option("base_url").rstrip("/") + "/events"
+    hook = weechat.hook_process_hashtable(
+        option("python") or "python3",
+        {"arg1": "-u", "arg2": "-c", "arg3": STREAM_HELPER, "arg4": url,
+         "stdin": "1", "buffer_flush": "1"},
+        0, "stream_output_cb", "")
+    if not hook:
+        say_error("couldn't start the event stream helper")
+        return
+    weechat.hook_set(hook, "stdin", token + "\n")
+    weechat.hook_set(hook, "stdin_close", "")
+    stream.hook = hook
+
+
+def stop_stream():
+    if stream.retry_timer:
+        weechat.unhook(stream.retry_timer)
+        stream.retry_timer = ""
+    if stream.hook:
+        hook, stream.hook = stream.hook, ""
+        weechat.unhook(hook)
+
+
+def schedule_reconnect():
+    if not connected:
+        return
+    delay = stream.retry_delay
+    stream.retry_delay = min(delay * 2, MAX_RECONNECT_DELAY)
+    say(f"event stream closed, reconnecting in {delay}s")
+    stream.retry_timer = weechat.hook_timer(delay * 1000, 0, 1, "reconnect_timer_cb", "")
+
+
+def reconnect_timer_cb(data, remaining_calls):
+    stream.retry_timer = ""
+    if connected:
+        start_stream()
+    return weechat.WEECHAT_RC_OK
+
+
+def stream_output_cb(data, command, return_code, out, err):
+    global connected
+    if out:
+        lines = (stream.partial_line + out).split("\n")
+        stream.partial_line = lines.pop()
+        for line in lines:
+            handle_helper_line(line)
+
+    still_running = return_code == weechat.WEECHAT_HOOK_PROCESS_RUNNING
+    if still_running:
+        return weechat.WEECHAT_RC_OK
+
+    stream.hook = ""
+    if return_code == weechat.WEECHAT_HOOK_PROCESS_ERROR:
+        say_error(f"couldn't run the event stream helper ({option('python') or 'python3'})")
+    if err.strip():
+        say_error(f"event stream helper: {err.strip()[:500]}")
+    if stream.http_status == 401:
+        say_error("the API token was rejected (401), not reconnecting")
+        connected = False
+    else:
+        schedule_reconnect()
+    return weechat.WEECHAT_RC_OK
+
+
+def handle_helper_line(line):
+    if line.startswith("STATUS "):
+        _, code, *details = line.split(" ", 2)
+        stream.http_status = int(code) if code.isdigit() else 0
+        if stream.http_status != 200:
+            say_error(f"event stream: HTTP {code} {' '.join(details)}")
+    elif line.startswith("ERROR "):
+        say_error(f"event stream: {line[6:]}")
+    elif line.startswith("L"):
+        handle_sse_line(line[1:])
+
+
+def handle_sse_line(line):
+    # https://developer.mozilla.org/docs/Web/API/Server-sent_events/Using_server-sent_events
+    if line == "":
+        if stream.data_lines:
+            name = stream.event_name or "message"
+            payload = "\n".join(stream.data_lines)
+            try:
+                event = json.loads(payload)
+            except ValueError:
+                event = {"raw": payload}
+            try:
+                handle_event(name, event if isinstance(event, dict) else {"value": event})
+            except Exception as e:
+                say_error(f"error handling {name} event: {e!r}")
+        stream.event_name, stream.data_lines = "", []
+    elif not line.startswith(":"):  # ":" lines are keep-alive comments
+        field, _, value = line.partition(":")
+        if value.startswith(" "):
+            value = value[1:]
+        if field == "event":
+            stream.event_name = value
+        elif field == "data":
+            stream.data_lines.append(value)
+
+
+# Event handlers
+
+def handle_event(name, event):
+    if name == "ready":
+        stream.retry_delay = 1
+        say("event stream connected")
+        if stream.was_connected:
+            # events aren't replayed, so catch up on what we missed
+            load_networks(after_reconnect=True)
+        stream.was_connected = True
+        return
+
+    network = networks.get(event.get("serverId"))
+    if not network:
+        if event.get("serverId") and name in ("connection-state", "channels-sync"):
+            load_networks()  # a network we haven't seen yet
+        return
+    handler = EVENT_HANDLERS.get(name)
+    if handler:
+        handler(network, event)
+
+
+def on_message(network, event):
+    nick = event.get("nick") or ""
+    channel = event.get("channel") or ""
+    own = bool(event.get("self")) or nick == network.nick
+    # For a private message, "channel" is our own nick when someone writes to
+    # us, and the other person's nick when we write to them.
+    name = channel if is_channel(channel) or own else nick
+    if not name:
+        return
+    chat = open_chat(network, name, history=False)
+    print_message(chat, nick, event.get("message") or "", event.get("timestamp") or now_ms(),
+                  bool(event.get("isAction")), own)
+    if own:
+        # we wrote here, maybe from another client, so it counts as read
+        chat.read_upto = max(chat.read_upto, chat.newest)
+
+
+def on_notice(network, event):
+    target = event.get("target") or ""
+    nick = event.get("nick") or ""
+    if is_channel(target):
+        chat = open_chat(network, target, history=False)
+    else:
+        chat = find_chat(network, nick)
+    buffer = chat.buffer if chat else server_buffer(network)
+    print_notice(buffer, nick, event.get("message") or "", event.get("timestamp") or now_ms())
+
+
+def on_join(network, event):
+    nick, channel = event.get("nick") or "", event.get("channel") or ""
+    if not channel:
+        return
+    if nick == network.nick:
+        chat = open_chat(network, channel, "channel", history=False)
+        if (network.id, channel.lower()) in pending_joins:
+            # we joined from this WeeChat, so switch to it like the irc plugin does
+            pending_joins.discard((network.id, channel.lower()))
+            weechat.buffer_set(chat.buffer, "display", "1")
+    else:
+        chat = find_chat(network, channel)
+        if not chat:
+            return
+        add_member(chat, nick)
+    if option_on("show_joins"):
+        print_info(chat.buffer, event.get("timestamp"), "join", "join",
+                   f"{colored(nick)}{user_host(event)} has joined {channel}", nick)
+
+
+def on_part(network, event):
+    nick, channel = event.get("nick") or "", event.get("channel") or ""
+    chat = find_chat(network, channel)
+    if not chat:
+        return
+    remove_member(chat, nick)
+    if option_on("show_joins") or nick == network.nick:
+        print_info(chat.buffer, event.get("timestamp"), "part", "quit",
+                   f"{colored(nick)}{user_host(event)} has left {channel}{in_parens(event.get('reason'))}",
+                   nick)
+    if nick == network.nick:
+        clear_members(chat)
+
+
+def on_quit(network, event):
+    nick = event.get("nick") or ""
+    for chat in chats_of(network):
+        if chat.is_channel:
+            was_here = remove_member(chat, nick)
+        else:
+            was_here = chat.name.lower() == nick.lower()
+        if was_here and option_on("show_joins"):
+            print_info(chat.buffer, event.get("timestamp"), "quit", "quit",
+                       f"{colored(nick)}{user_host(event)} has quit{in_parens(event.get('reason'))}", nick)
+
+
+def on_kick(network, event):
+    kicker, kicked = event.get("nick") or "", event.get("kicked") or ""
+    chat = find_chat(network, event.get("channel") or "")
+    if not chat:
+        return
+    remove_member(chat, kicked)
+    print_info(chat.buffer, event.get("timestamp"), "kick", "quit",
+               f"{colored(kicker)} has kicked {colored(kicked)}{in_parens(event.get('reason'))}", kicker)
+    if kicked == network.nick:
+        clear_members(chat)
+
+
+def on_nick(network, event):
+    old, new = event.get("oldNick") or "", event.get("newNick") or ""
+    if not (old and new):
+        return
+    if old == network.nick:
+        update_nick(network, new)
+        print_info(server_buffer(network), event.get("timestamp"), "nick", "network",
+                   f"You are now known as {colored(new)}")
+    for chat in chats_of(network):
+        if chat.is_channel and old.lower() in chat.members:
+            _, prefix = chat.members[old.lower()]
+            remove_member(chat, old)
+            add_member(chat, new, prefix)
+        elif chat.name.lower() != old.lower():
+            continue
+        print_info(chat.buffer, event.get("timestamp"), "nick", "network",
+                   f"{colored(old)} is now known as {colored(new)}", new)
+
+
+def on_topic(network, event):
+    chat = find_chat(network, event.get("channel") or "")
+    if not chat:
+        return
+    topic = event.get("topic") or ""
+    set_topic(chat, topic)
+    print_info(chat.buffer, event.get("timestamp"), "topic", "network",
+               f"{colored(event.get('nick') or '')} has changed topic for {chat.name} to "
+               f"\"{irc_colors(topic)}{weechat.color('reset')}\"")
+
+
+def on_mode(network, event):
+    target = event.get("target") or ""
+    params = event.get("params") or []
+    if isinstance(params, list):
+        params = " ".join(map(str, params))
+    text = (f"Mode {target} [{event.get('modes') or ''}{' ' + params if params else ''}] "
+            f"by {colored(event.get('nick') or 'server')}")
+    chat = find_chat(network, target) if is_channel(target) else None
+    if chat:
+        print_info(chat.buffer, event.get("timestamp"), "mode", "network", text)
+        load_members(chat)  # simplest way to get the new prefixes right
+    else:
+        print_info(server_buffer(network), event.get("timestamp"), "mode", "network", text)
+
+
+def on_invite(network, event):
+    buffer = server_buffer(network)
+    channel = event.get("channel")
+    print_info(buffer, event.get("timestamp"), "invite", "network",
+               f"{colored(event.get('nick') or '')} has invited you to {channel} (/join {channel})")
+    weechat.buffer_set(buffer, "hotlist", "2")
+
+
+def on_connection_state(network, event):
+    network.status = event.get("status") or network.status
+    if event.get("nickname"):
+        update_nick(network, event["nickname"])
+    buffer = server_buffer(network)
+    weechat.buffer_set(buffer, "title", f"Injected: {network.name} [{network.status}]")
+    error = event.get("error")
+    print_info(buffer, event.get("timestamp"), "connection", "error" if error else "network",
+               f"Network {network.name}: {network.status}{in_parens(error)}")
+
+
+def on_channels_sync(network, event):
+    load_chats(network, resync=True)
+
+
+def on_user_list(network, event):
+    chat = find_chat(network, event.get("channel") or "")
+    if chat:
+        set_members(chat, event.get("users"))
+
+
+def on_channel_info(network, event):
+    chat = find_chat(network, event.get("channel") or "")
+    if chat and event.get("topic") is not None:
+        set_topic(chat, event["topic"])
+
+
+def on_whois(network, event):
+    buffer = weechat.current_buffer()
+    owner = buffers.get(buffer)
+    if not (owner is network or getattr(owner, "network", None) is network):
+        buffer = server_buffer(network)
+    delim = weechat.color("chat_delimiters")
+    start = f"{delim}[{colored(event.get('nick') or '?')}{delim}] "
+    lines = [f"{start}({event.get('ident')}@{event.get('hostname')}): {event.get('realname') or ''}"]
+    for key in ("account", "server", "channels", "idle", "away"):
+        value = event.get(key)
+        if isinstance(value, list):
+            value = " ".join(map(str, value))
+        if value:
+            lines.append(f"{start}{key}: {value}")
+    for line in lines:
+        print_info(buffer, event.get("timestamp"), "whois", "network", line + weechat.color("reset"))
+
+
+def on_error(network, event):
+    chat = find_chat(network, event.get("channel") or event.get("nick") or "")
+    buffer = chat.buffer if chat else server_buffer(network)
+    reason = event.get("reason")
+    print_info(buffer, event.get("timestamp"), "error", "error",
+               (event.get("error") or "error") + (f": {reason}" if reason else ""))
+
+
+def on_read_state(network, event):
+    chat = find_chat(network, event.get("target") or "")
+    if not chat:
+        return
+    read_upto = int(event.get("lastReadTimestamp") or 0)
+    chat.read_upto = max(chat.read_upto, read_upto)
+    if option_on("sync_read") and read_upto >= chat.newest:
+        weechat.buffer_set(chat.buffer, "hotlist", "-1")
+
+
+def on_server_text(network, event):
+    """motd, wallops and server notices go to the server buffer."""
+    text = event.get("message") or event.get("text") or event.get("motd") or ""
+    if isinstance(text, list):
+        text = "\n".join(map(str, text))
+    sender = f"{colored(event['nick'])} " if event.get("nick") else ""
+    for line in irc_colors(str(text)).splitlines():
+        print_info(server_buffer(network), event.get("timestamp"), "server", "network", sender + line)
+
+
+EVENT_HANDLERS = {
+    "message": on_message,
+    "notice": on_notice,
+    "join": on_join,
+    "part": on_part,
+    "quit": on_quit,
+    "kick": on_kick,
+    "nick": on_nick,
+    "topic": on_topic,
+    "mode": on_mode,
+    "invite": on_invite,
+    "connection-state": on_connection_state,
+    "channels-sync": on_channels_sync,
+    "user-list": on_user_list,
+    "channel-info": on_channel_info,
+    "whois": on_whois,
+    "error": on_error,
+    "read-state": on_read_state,
+    "motd": on_server_text,
+    "wallops": on_server_text,
+    "snotice": on_server_text,
+}
+
+
+# Read markers
+
+def buffer_switch_cb(data, signal, buffer):
+    chat = buffers.get(buffer)
+    if option_on("mark_read") and isinstance(chat, Chat) and chat.newest > chat.read_upto:
+        mark_read(chat)
+    return weechat.WEECHAT_RC_OK
+
+
+def mark_read(chat):
+    chat.read_upto = chat.newest
+
+    def done(response):
+        # the server only moves markers forward, so trust what it sends back
+        chat.read_upto = max(chat.read_upto, int(response.get("lastReadTimestamp") or 0))
+
+    api("PUT", network_path(chat.network, "read-state"),
+        {"target": chat.name, "lastReadTimestamp": chat.newest}, done)
+
+
+# /injected
+
+def connect():
+    def logged_in(me):
+        global connected
+        token = me.get("token") or {}
+        say(f"logged in as {me.get('username')} (plan: {me.get('plan')}, "
+            f"token \"{token.get('name')}\", scopes: {','.join(token.get('scopes') or [])})")
+        connected = True
+        stream.retry_delay = 1
+        stream.was_connected = False
+        start_stream()
+        load_networks()
+
+    if not get_token():
+        say_error('set a token first: /set plugins.var.python.injected.token "${sec.data.injected_token}"')
+        return
+    api("GET", "/me", on_success=logged_in)
+
+
+def disconnect():
+    global connected
+    connected = False
+    stop_stream()
+    say("disconnected from the API (Injected keeps your IRC connections up)")
+
+
+def find_network(name):
+    for network in networks.values():
+        if name in (network.id, network.name) or name.lower() == network.slug.lower():
+            return network
+    return None
+
+
+def context(buffer):
+    """The (network, chat) a buffer belongs to. chat is None for server buffers."""
+    owner = buffers.get(buffer)
+    if isinstance(owner, Chat):
+        return owner.network, owner
+    return owner, None
+
+
+def list_networks():
+    def done(response):
+        for data in response.get("networks") or []:
+            state = data.get("state") or {}
+            say(f"  {data.get('name')}  {data.get('host')}:{data.get('port')}  {state.get('status')}  "
+                f"nick={state.get('nickname')}  channels={state.get('channelCount')}  id={data.get('id')}")
+    api("GET", "/networks", on_success=done)
+
+
+def injected_command_cb(data, buffer, args):
+    words = args.split()
+    action = words[0].lower() if words else "status"
+
+    if action == "connect":
+        connect()
+    elif action == "disconnect":
+        disconnect()
+    elif action == "reconnect":
+        disconnect()
+        connect()
+    elif action == "status":
+        say(f"api: {'connected' if connected else 'disconnected'}, "
+            f"stream: {'running' if stream.hook else 'stopped'}")
+        for network in networks.values():
+            say(f"  {network.name} [{network.status}] nick={network.nick} id={network.id}")
+    elif action == "list":
+        list_networks()
+    elif action == "net" and len(words) >= 2 and words[1] in ("connect", "disconnect", "reconnect"):
+        network = find_network(words[2]) if len(words) >= 3 else context(buffer)[0]
+        if not network:
+            say_error("unknown network: give its name, or run this from one of its buffers")
+        else:
+            api("POST", network_path(network, words[1]),
+                on_success=lambda _: say(f"{words[1]} requested for {network.name}"))
+    elif action == "history":
+        network, chat = context(buffer)
+        if not chat:
+            say_error("run /injected history in a channel or query buffer")
+        else:
+            limit = words[1] if len(words) > 1 else option("history_lines")
+            api("GET", network_path(network, "messages"), params={"target": chat.name, "limit": limit},
+                on_success=lambda response: [print_history_line(chat, m)
+                                             for m in response.get("messages") or []])
+    else:
+        weechat.command("", "/help injected")
+    return weechat.WEECHAT_RC_OK
+
+
+# IRC commands typed in Injected buffers
+#
+# Each handler gets (network, chat, args, buffer) and returns False when the
+# arguments are wrong, so the usage line gets printed.
+
+def channel_and_rest(chat, args):
+    """Split "[#channel] rest", defaulting to the current channel."""
+    first, _, rest = args.partition(" ")
+    if is_channel(first):
+        return first, rest
+    return (chat.name if chat and chat.is_channel else ""), args
+
+
+def cmd_me(network, chat, args, buffer):
+    if chat:
+        send_message(network, chat.name, args, "action")
+
+
+def cmd_msg(network, chat, args, buffer):
+    target, _, text = args.partition(" ")
+    if not text:
+        return False
+    send_message(network, target, text)
+
+
+def cmd_notice(network, chat, args, buffer):
+    target, _, text = args.partition(" ")
+    if not text:
+        return False
+    send_message(network, target, text, "notice")
+
+
+def cmd_query(network, chat, args, buffer):
+    nick, _, text = args.partition(" ")
+    if not nick:
+        return False
+    weechat.buffer_set(open_chat(network, nick, "private").buffer, "display", "1")
+    if text:
+        send_message(network, nick, text)
+
+
+def cmd_join(network, chat, args, buffer):
+    words = args.split()
+    if not words:
+        return False
+    keys = words[1].split(",") if len(words) > 1 else []
+    for i, channel in enumerate(words[0].split(",")):
+        if not is_channel(channel):
+            channel = "#" + channel
+        body = {"channel": channel}
+        if i < len(keys) and keys[i]:
+            body["key"] = keys[i]
+        pending_joins.add((network.id, channel.lower()))
+        api("POST", network_path(network, "join"), body)
+
+
+def cmd_part(network, chat, args, buffer):
+    channel, reason = channel_and_rest(chat, args)
+    if not channel:
+        return False
+    body = {"channel": channel}
+    if reason:
+        body["reason"] = reason
+    api("POST", network_path(network, "part"), body)
+
+
+def cmd_topic(network, chat, args, buffer):
+    channel, topic = channel_and_rest(chat, args)
+    if not channel:
+        return False
+    if topic:
+        api("POST", network_path(network, "topic"), {"channel": channel, "topic": topic})
+    else:
+        target = find_chat(network, channel)
+        current = weechat.buffer_get_string(target.buffer, "title") if target else "?"
+        weechat.prnt(buffer, f"{weechat.prefix('network')}Topic for {channel}: {current}")
+
+
+def cmd_nick(network, chat, args, buffer):
+    if not args.strip():
+        return False
+    api("POST", network_path(network, "nick"), {"nick": args.split()[0]})
+
+
+def cmd_away(network, chat, args, buffer):
+    api("POST", network_path(network, "away"), {"message": args})
+
+
+def send_raw(network, line):
+    api("POST", network_path(network, "raw"), {"line": line.strip()})
+
+
+def cmd_quote(network, chat, args, buffer):
+    if not args.strip():
+        return False
+    send_raw(network, args)
+
+
+def cmd_kick(network, chat, args, buffer):
+    if not args.strip():
+        return False
+    first, _, rest = args.partition(" ")
+    if chat and chat.is_channel and not is_channel(first):
+        # /kick nick [reason] in the current channel
+        send_raw(network, f"KICK {chat.name} {first}" + (f" :{rest}" if rest else ""))
+    else:
+        send_raw(network, f"KICK {args}")
+
+
+def cmd_mode(network, chat, args, buffer):
+    if chat and chat.is_channel and (not args or args[0] in "+-"):
+        send_raw(network, f"MODE {chat.name} {args}")
+    else:
+        send_raw(network, f"MODE {args}")
+
+
+def cmd_invite(network, chat, args, buffer):
+    words = args.split()
+    if not words:
+        return False
+    if chat and chat.is_channel and len(words) == 1:
+        send_raw(network, f"INVITE {words[0]} {chat.name}")
+    else:
+        send_raw(network, f"INVITE {args}")
+
+
+def cmd_ctcp(network, chat, args, buffer):
+    words = args.split()
+    if len(words) < 2:
+        return False
+    nick, kind, *rest = words
+    send_message(network, nick, "\x01" + " ".join([kind.upper()] + rest) + "\x01")
+
+
+def passthrough(irc_command):
+    def handler(network, chat, args, buffer):
+        send_raw(network, f"{irc_command} {args}")
+    return handler
+
+
+IRC_COMMANDS = {
+    "me": (cmd_me, "/me <action>"),
+    "msg": (cmd_msg, "/msg <target> <text>"),
+    "privmsg": (cmd_msg, "/msg <target> <text>"),
+    "notice": (cmd_notice, "/notice <target> <text>"),
+    "query": (cmd_query, "/query <nick> [text]"),
+    "join": (cmd_join, "/join <#channel>[,#channel2] [key[,key2]]"),
+    "part": (cmd_part, "/part [#channel] [reason]"),
+    "topic": (cmd_topic, "/topic [#channel] [topic]"),
+    "nick": (cmd_nick, "/nick <newnick>"),
+    "away": (cmd_away, "/away [message]"),
+    "quote": (cmd_quote, "/quote <raw irc line>"),
+    "raw": (cmd_quote, "/raw <raw irc line>"),
+    "kick": (cmd_kick, "/kick [#channel] <nick> [reason]"),
+    "mode": (cmd_mode, "/mode [target] <modes>"),
+    "invite": (cmd_invite, "/invite <nick> [#channel]"),
+    "ctcp": (cmd_ctcp, "/ctcp <nick> <type> [args]"),
+    "whois": (passthrough("WHOIS"), "/whois <nick>"),
+    "who": (passthrough("WHO"), "/who <mask>"),
+    "names": (passthrough("NAMES"), "/names <#channel>"),
+    "list": (passthrough("LIST"), "/list [args]"),
+}
+
+
+def irc_command_cb(data, buffer, command):
+    network, chat = context(buffer)
+    if not network:
+        return weechat.WEECHAT_RC_OK  # not ours, let WeeChat handle it
+
+    name, _, args = command.partition(" ")
+    if name[1:].lower() not in IRC_COMMANDS:
+        return weechat.WEECHAT_RC_OK
+    handler, usage = IRC_COMMANDS[name[1:].lower()]
+    if handler(network, chat, args.strip(), buffer) is False:
+        weechat.prnt(buffer, f"{weechat.prefix('error')}usage: {usage}")
+    return weechat.WEECHAT_RC_OK_EAT
+
+
+def unload_cb():
+    stop_stream()
+    return weechat.WEECHAT_RC_OK
+
+
+HELP = """\
+    connect: log in to the API, open buffers and start the event stream
+ disconnect: stop the event stream (your IRC connections stay up on Injected)
+  reconnect: disconnect, then connect
+     status: show the API and stream status and known networks
+       list: list the networks on your Injected account
+        net: ask Injected to connect, disconnect or reconnect a network (needs the 'manage' scope)
+    history: fetch the last <n> lines into the current buffer
+
+Setup:
+  1. In Injected, open user menu > Account settings > API tokens and create a token with the
+     'read' and 'send' scopes (add 'manage' for /injected net ...)
+  2. /secure set injected_token inj_pat_...
+  3. /set plugins.var.python.injected.token "${sec.data.injected_token}"
+  4. /injected connect
+
+The script handles these commands in Injected buffers: """ + " ".join(f"/{c}" for c in IRC_COMMANDS) + """
+
+Options: /fset plugins.var.python.injected"""
+
+
+def main():
+    if not weechat.register(SCRIPT_NAME, SCRIPT_AUTHOR, SCRIPT_VERSION, SCRIPT_LICENSE,
+                            SCRIPT_DESC, "unload_cb", ""):
+        return
+
+    if int(weechat.info_get("version_number", "") or 0) < 0x04010000:
+        say_error("WeeChat 4.1 or newer is required (for hook_url)")
+
+    for name, (default, description) in OPTIONS.items():
+        if not weechat.config_is_set_plugin(name):
+            weechat.config_set_plugin(name, default)
+        weechat.config_set_desc_plugin(name, f'{description} (default: "{default}")')
+
+    weechat.hook_command(
+        SCRIPT_NAME, "Use your Injected IRC networks",
+        "connect || disconnect || reconnect || status || list"
+        " || net connect|disconnect|reconnect [<network>] || history [<n>]",
+        HELP,
+        "connect || disconnect || reconnect || status || list"
+        " || net connect|disconnect|reconnect || history",
+        "injected_command_cb", "")
+    for name in IRC_COMMANDS:
+        weechat.hook_command_run(f"/{name}", "irc_command_cb", "")
+        weechat.hook_command_run(f"/{name} *", "irc_command_cb", "")
+    weechat.hook_signal("buffer_switch", "buffer_switch_cb", "")
+
+    if not get_token():
+        say("no API token set yet, see /help injected")
+    elif option_on("autoconnect"):
+        connect()
+
+
+if __name__ == "__main__":
+    main()
