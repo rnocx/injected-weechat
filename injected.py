@@ -140,6 +140,8 @@ class Chat:
         self.topic = ""
         self.waiting_for_history = False
         self.first_live_line = None
+        self.members_loaded = False
+        self.pending_history = None  # history that waits for the member list
 
     @property
     def is_channel(self):
@@ -230,6 +232,14 @@ def say_error(message):
 
 def colored(nick):
     return weechat.info_get("nick_color", nick) + nick + weechat.color("reset")
+
+
+def nick_with_mode(chat, nick):
+    """The nick as the prefix column shows it, with its channel mode: @bob, +alice."""
+    _, mode = chat.members.get(nick.lower(), (nick, "")) if chat.is_channel else (nick, "")
+    if not mode:
+        return colored(nick)
+    return weechat.color(NICK_PREFIX_COLORS.get(mode, "lightblue")) + mode + colored(nick)
 
 
 def in_parens(text):
@@ -391,6 +401,7 @@ def buffer_close_cb(data, buffer):
     if isinstance(owner, Network):
         owner.buffer = ""
     elif owner:
+        owner.buffer = ""  # late history or member replies then print nowhere
         chats.pop((owner.network.id, owner.name.lower()), None)
     return weechat.WEECHAT_RC_OK
 
@@ -572,7 +583,7 @@ def print_message(chat, nick, text, timestamp, action=False, own=False, backlog=
         print_line(chat.buffer, timestamp, tags + ["irc_action"], weechat.prefix("action"),
                    f"{colored(nick)} {text}")
     else:
-        print_line(chat.buffer, timestamp, tags, colored(nick), text)
+        print_line(chat.buffer, timestamp, tags, nick_with_mode(chat, nick), text)
     saw_line(chat, timestamp)
 
 
@@ -680,7 +691,8 @@ def load_history(chat, missed_only=False):
     chat.first_live_line = None
     chat.waiting_for_history = True
 
-    def done(response):
+    def show(response):
+        chat.pending_history = None
         chat.waiting_for_history = False
         stop_at = chat.first_live_line or float("inf")
         messages = [m for m in response.get("messages") or []
@@ -693,13 +705,44 @@ def load_history(chat, missed_only=False):
             print_line(chat.buffer, 0, ["no_log", "notify_none"], "",
                        f"{weechat.color('darkgray')}---- end of history ----")
 
+    def done(response):
+        if not chat.is_channel or chat.members_loaded:
+            show(response)
+            return
+        # wait for the member list so the lines get nick modes (@, +), but not
+        # forever in case that request fails
+        chat.pending_history = lambda: show(response)
+        pending_histories[id(chat)] = chat
+        weechat.hook_timer(3000, 0, 1, "pending_history_cb", str(id(chat)))
+
     api("GET", network_path(chat.network, "messages"), on_success=done,
         params={"target": chat.name, "limit": limit})
 
 
+pending_histories = {}  # id(chat) -> chat whose history waits for its members
+
+
+def flush_pending_history(chat):
+    pending_histories.pop(id(chat), None)
+    if chat.pending_history:
+        chat.pending_history()
+
+
+def pending_history_cb(chat_id, remaining_calls):
+    chat = pending_histories.get(int(chat_id))
+    if chat:
+        flush_pending_history(chat)
+    return weechat.WEECHAT_RC_OK
+
+
 def load_members(chat):
+    def done(response):
+        set_members(chat, response.get("members"))
+        chat.members_loaded = True
+        flush_pending_history(chat)
+
     api("GET", network_path(chat.network, "members"), params={"channel": chat.name},
-        on_success=lambda response: set_members(chat, response.get("members")))
+        on_success=done)
 
 
 def load_topics(network):
