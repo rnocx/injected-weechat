@@ -35,7 +35,15 @@ The script connects automatically when it loads. You can also run `/injected con
 - Text you type in a channel or query buffer is sent with `POST /messages`.
 - These commands are handled in Injected buffers: `/me /msg /notice /query /join /part /topic /nick /away
   /quote /whois /mode /kick /invite /who /names /list /ctcp`.
-- `/injected connect|disconnect|reconnect|status|list|history [n]|net connect|disconnect|reconnect [net]`
+- `/injected connect|disconnect|reconnect|status|list|history [n]|attach|detach [net]|net connect|disconnect|reconnect [net]`
+- By default WeeChat attaches to every network on your account. To pick which ones it shows, use
+  `/injected detach <network>` and `/injected attach <network>`, or set the list yourself:
+  ```
+  /set plugins.var.python.injected.networks "libera,oftc"   # only these
+  /set plugins.var.python.injected.networks "*,!efnet"      # everything but efnet
+  ```
+  Names, ids and wildcards work. A detached network gets no buffers here, but it stays connected on
+  Injected and other clients still see it. `/injected list` shows which networks are attached.
 - Manage the networks on your account with `/injected net` (needs the `manage` scope):
   ```
   /injected net add libera irc.libera.chat/6697 -nick=me -autojoin=#weechat,#libera
@@ -66,6 +74,7 @@ The script connects automatically when it loads. You can also run `/injected con
 | `mark_read`     | `on`                               | move Injected's read marker when you switch to a buffer     |
 | `sync_read`     | `on`                               | drop a buffer from the hotlist when it is read elsewhere    |
 | `show_joins`    | `on`                               | show join/part/quit                                         |
+| `networks`      | `*`                                | networks to attach to (`libera,oftc`, `*,!efnet`; empty: none) |
 
 ## How it works
 

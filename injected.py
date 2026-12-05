@@ -48,6 +48,9 @@ OPTIONS = {
     "mark_read": ("on", "Move Injected's read marker when you switch to a buffer"),
     "sync_read": ("on", "Drop a buffer from the hotlist when it's read in another Injected client"),
     "show_joins": ("on", "Show joins, parts and quits"),
+    "networks": ("*", "Comma-separated networks to attach to in WeeChat, by name or id; wildcards "
+                      "work and \"!name\" leaves one out, so \"*,!efnet\" is everything but efnet "
+                      "(empty: none). /injected attach and detach change this for you"),
 }
 
 CHANNEL_PREFIXES = "#&+!"
@@ -105,14 +108,21 @@ class Network:
         self.buffer = ""
         self.update(data)
         # fixed at creation, so renaming a network doesn't split its buffers
-        self.slug = "".join(c if c.isalnum() or c in "-_" else "_" for c in self.name) or self.id
+        self.slug = make_slug(self.name) or self.id
 
     def update(self, data):
         self.name = data.get("name") or data.get("host") or self.id
+        self.host = data.get("host") or ""
+        self.port = data.get("port") or ""
         state = data.get("state") or {}
         self.status = state.get("status", "disconnected")
         # the nick the server actually gave us, which may differ from the configured one
         self.nick = state.get("nickname") or data.get("nickname") or ""
+
+    @property
+    def attached(self):
+        """Whether WeeChat shows this network, going by the networks option."""
+        return network_wanted(self.id, self.name, self.slug)
 
 
 class Chat:
@@ -181,6 +191,29 @@ def option_on(name):
 
 def get_token():
     return weechat.string_eval_expression(option("token"), {}, {}, {}).strip()
+
+
+def make_slug(name):
+    return "".join(c if c.isalnum() or c in "-_" else "_" for c in name or "")
+
+
+def network_masks():
+    return [mask.strip() for mask in option("networks").split(",") if mask.strip()]
+
+
+def network_wanted(*names, masks=None):
+    """True if the networks option takes a network known by any of these names.
+
+    One positive mask has to match and no "!mask" may match, whichever of the
+    network's names (id, name, slug) they are written with.
+    """
+    names = [name for name in names if name]
+    masks = network_masks() if masks is None else masks
+    excluded = any(weechat.string_match(name, mask[1:], 0)
+                   for mask in masks if mask.startswith("!") for name in names)
+    included = any(weechat.string_match(name, mask, 0)
+                   for mask in masks if not mask.startswith("!") for name in names)
+    return included and not excluded
 
 
 def is_channel(name):
@@ -720,22 +753,37 @@ def load_chats(network, resync=False):
     api("GET", network_path(network, "buffers"), on_success=done)
 
 
+def open_network(network):
+    """Open a network's server buffer and its channels and queries."""
+    is_new = not network.buffer
+    buffer = server_buffer(network)
+    update_nick(network, network.nick)
+    if is_new:
+        print_info(buffer, 0, "status", "network",
+                   f"Network {network.name} ({network.host}:{network.port}) "
+                   f"is {network.status} as {network.nick}")
+    load_chats(network)
+
+
+def close_network(network):
+    """Close a network's buffers here. Nothing changes on Injected."""
+    for chat in chats_of(network):
+        weechat.buffer_close(chat.buffer)
+    if network.buffer:
+        weechat.buffer_close(network.buffer)
+
+
 def load_networks(after_reconnect=False):
     def done(response):
         for data in response.get("networks") or []:
             network = networks.get(data["id"])
-            is_new = network is None
             if network:
                 network.update(data)
             else:
                 network = networks[data["id"]] = Network(data)
-            buffer = server_buffer(network)
-            update_nick(network, network.nick)
-            if is_new:
-                print_info(buffer, 0, "status", "network",
-                           f"Network {network.name} ({data.get('host')}:{data.get('port')}) "
-                           f"is {network.status} as {network.nick}")
-            load_chats(network)
+            # detached networks are known (for /injected net and attach) but get no buffers
+            if network.attached:
+                open_network(network)
         if after_reconnect:
             for chat in list(chats.values()):
                 load_history(chat, missed_only=True)
@@ -904,6 +952,8 @@ def handle_event(name, event):
     if not network:
         if event.get("serverId") and name in ("connection-state", "channels-sync"):
             load_networks()  # a network we haven't seen yet
+        return
+    if not network.attached:
         return
     handler = EVENT_HANDLERS.get(name)
     if handler:
@@ -1262,9 +1312,60 @@ def list_networks():
     def done(response):
         for data in response.get("networks") or []:
             state = data.get("state") or {}
-            say(f"  {data.get('name')}  {data.get('host')}:{data.get('port')}  {state.get('status')}  "
-                f"nick={state.get('nickname')}  channels={state.get('channelCount')}  id={data.get('id')}")
+            name = data.get("name") or data.get("host") or data.get("id")
+            shown = "attached" if network_wanted(data.get("id"), name, make_slug(name)) else "detached"
+            say(f"  {name}  {data.get('host')}:{data.get('port')}  {state.get('status')}  "
+                f"nick={state.get('nickname')}  channels={state.get('channelCount')}  "
+                f"{shown}  id={data.get('id')}")
     api("GET", "/networks", on_success=done)
+
+
+# Choosing which networks WeeChat shows
+
+def attach_command(words, buffer, attach):
+    """/injected attach <network> and /injected detach [<network>]"""
+    verb = "attach" if attach else "detach"
+    if words:
+        network = find_network(words[0])
+        name = network.slug if network else words[0]
+        if not network and connected:
+            say_error(f"unknown network {words[0]!r}, see /injected list")
+            return
+    else:
+        network = context(buffer)[0]
+        if not network:
+            say_error(f"usage: /injected {verb} <network>")
+            return
+        name = network.slug
+    names = [network.id, network.name, network.slug] if network else [name]
+
+    if network_wanted(*names) == attach:
+        say(f"{name} is already {verb}ed")
+        return
+    # drop entries naming this network, then add one if the rest still disagree
+    lowered = {n.lower() for n in names}
+    masks = [mask for mask in network_masks() if mask.lstrip("!").lower() not in lowered]
+    if network_wanted(*names, masks=masks) != attach:
+        masks.append(name if attach else f"!{name}")
+    weechat.config_set_plugin("networks", ",".join(masks))
+    # networks_option_cb opens or closes the buffers
+    if not connected:
+        say(f"{name} will be {verb}ed when you connect")
+
+
+def networks_option_cb(data, option_name, value):
+    """Open or close buffers to match the networks option."""
+    if not connected:
+        return weechat.WEECHAT_RC_OK
+    for network in list(networks.values()):
+        is_open = bool(network.buffer or chats_of(network))
+        if network.attached and not is_open:
+            open_network(network)
+            say(f"attached {network.name}")
+        elif not network.attached and is_open:
+            close_network(network)
+            say(f"detached {network.name} (it stays connected on Injected)")
+    return weechat.WEECHAT_RC_OK
 
 
 # Managing networks on Injected (needs the token's "manage" scope)
@@ -1361,7 +1462,10 @@ def add_network(words):
             say_error("Injected didn't return the new network")
             return
         network = networks[data["id"]] = Network(data)
-        server_buffer(network)
+        if network.attached:
+            server_buffer(network)
+        else:
+            attach_command([network.slug], "", True)  # you added it here, so show it
         if response.get("ok") is False:
             say_error(f"added {network.name}, but it couldn't connect: {response.get('connectError')}")
         else:
@@ -1402,10 +1506,7 @@ def change_network(network, words, rest):
 
 def delete_network(network):
     def done(_):
-        for chat in chats_of(network):
-            weechat.buffer_close(chat.buffer)
-        if network.buffer:
-            weechat.buffer_close(network.buffer)
+        close_network(network)
         networks.pop(network.id, None)
         say(f"deleted {network.name} from Injected (its message history is kept there)")
 
@@ -1503,9 +1604,12 @@ def injected_command_cb(data, buffer, args):
         say(f"api: {'connected' if connected else 'disconnected'}, "
             f"stream: {'running' if stream.hook else 'stopped'}")
         for network in networks.values():
-            say(f"  {network.name} [{network.status}] nick={network.nick} id={network.id}")
+            say(f"  {network.name} [{network.status}] nick={network.nick} "
+                f"{'attached' if network.attached else 'detached'} id={network.id}")
     elif action == "list":
         list_networks()
+    elif action in ("attach", "detach"):
+        attach_command(words[1:], buffer, action == "attach")
     elif action == "net":
         network_command(buffer, words[1:], args)
     elif action == "history":
@@ -1718,6 +1822,10 @@ HELP = """\
   reconnect: disconnect and connect again, keeping the buffers open
      status: show the API and stream status and known networks
        list: list the networks on your Injected account
+     attach: show a network in WeeChat: open its buffers and follow its events
+     detach: stop showing a network in WeeChat and close its buffers (it stays connected on
+             Injected; use "net disconnect" for that). Both change the 'networks' option, which
+             is the list of networks to attach to when connecting (default: all of them)
     history: fetch the last <n> lines into the current buffer
         net: manage the networks on your Injected account (needs the 'manage' scope).
              <network> can be left out inside one of the network's buffers.
@@ -1737,6 +1845,8 @@ HELP = """\
              commands, unless you set them again in the same command.
 
 Examples:
+  /injected detach efnet
+  /set plugins.var.python.injected.networks "libera,oftc"
   /injected net add libera irc.libera.chat/6697 -nick=me -autojoin=#weechat,#libera
   /injected net set libera -sasl_username=me -sasl_password=${sec.data.libera}
   /injected net set libera realname My Real Name
@@ -1770,10 +1880,12 @@ def main():
     weechat.hook_command(
         SCRIPT_NAME, "Use your Injected IRC networks",
         "connect || disconnect || reconnect || status || list || history [<n>]"
+        " || attach <network> || detach [<network>]"
         " || net add <name> <host>[/<port>] [options]"
         " || net set|show|del|connect|disconnect|reconnect [<network>] ...",
         HELP,
         "connect || disconnect || reconnect || status || list || history"
+        " || attach|detach %(injected_networks)"
         " || net add"
         " || net set %(injected_networks) %(injected_settings)"
         " || net show|del|connect|disconnect|reconnect %(injected_networks)",
@@ -1784,6 +1896,7 @@ def main():
         weechat.hook_command_run(f"/{name}", "irc_command_cb", "")
         weechat.hook_command_run(f"/{name} *", "irc_command_cb", "")
     weechat.hook_signal("buffer_switch", "buffer_switch_cb", "")
+    weechat.hook_config(f"plugins.var.python.{SCRIPT_NAME}.networks", "networks_option_cb", "")
 
     if not get_token():
         say("no API token set yet, see /help injected")
